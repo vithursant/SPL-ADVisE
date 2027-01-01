@@ -15,1057 +15,492 @@
 # You should have received a copy of the GNU General Public License along with
 # SPL-ADVisE. If not, see <http://www.gnu.org/licenses/>.
 
+"""Self-Paced Learning with Adaptive Deep Visual Embeddings (SPL-ADVisE).
 
-import matplotlib
-matplotlib.use('Agg')
-import os
-import os.path
+Training modes (pick one):
+  --random     Baseline: uniformly shuffled mini-batches over the full set.
+  --spld       Baseline: SPLD with fixed k-means clusters of the student's
+               initial outputs.
+  --magnet     Train only the embedding CNN with the magnet loss.
+  --spladvise  SPL-ADVisE: the embedding CNN is trained with the magnet loss
+               alongside the student, and its per-class k-means clusters
+               define the diversity groups of the self-paced selection.
+"""
+
 import argparse
-import torch
-import torchvision
-import torch.nn as nn
-from torchvision import datasets, transforms
-from torchvision.utils import make_grid
-from torch.autograd import Variable
-from torch.optim.lr_scheduler import ReduceLROnPlateau, ExponentialLR, StepLR, MultiStepLR
+import copy
+import math
+import os
+import random
+import time
 
-import torch.backends.cudnn as cudnn
-import torch.nn.functional as F
-
-from tqdm import tqdm, trange
 import numpy as np
-import pdb
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, SubsetRandomSampler
+from torchvision import datasets, transforms
+from tqdm import tqdm
 
-import csv
-from models.preact_resnet import PreActResNet18, PreActResNet34, PreActResNet50, PreActResNet101, PreActResNet152
-from models.wide_resnet import Wide_ResNet
+from magnet_loss.magnet_loss import MagnetLoss
+from magnet_loss.magnet_tools import (ClusterBatchBuilder, compute_losses,
+                                      compute_reps, spld_select)
+from magnet_loss.utils import plot_embedding, plot_smooth
+from models.fashion_model import FashionSimpleNet
 from models.lenet import LeNet
 from models.magnet_lenet import MagnetLeNet
-from models.fashion_model import FashionSimpleNet
+from models.preact_resnet import (PreActResNet18, PreActResNet34,
+                                  PreActResNet50, PreActResNet101,
+                                  PreActResNet152)
 from models.vgg_cifar import VGG
+from models.wide_resnet import Wide_ResNet
+from utils.logger import CSVLogger
 
-from datasets.fashion import FashionMNIST
-
-from utils.sampler import SubsetSequentialSampler
-
-from magnet_loss.magnet_tools import *
-from magnet_loss.magnet_loss import MagnetLoss
-from magnet_loss.utils import *
-
-# For distributed computing on SLURM
-#sqsub -q gpu -f mpi -n 1 --mpp=4G -r 240m --gpp 1 -o /dev/null --nompirun screen -D -m
-
-#vis = visdom.Visdom()
-#vis.env = 'cnn_feat_dropout'
-
-model_names = ['vgg','resnet18', 'resnet34', 'resnet50', 'resnet101', 'resnet152', 'wideresnet', 'lenet', 'magnetlenet', 'magnetfashion']
-magnet_names = ['vgg', 'resnet18', 'resnet34', 'resnet50', 'resnet101', 'resnet152', 'wideresnet', 'lenet', 'magnetlenet', 'magnetfashion']
+model_names = ['vgg', 'resnet18', 'resnet34', 'resnet50', 'resnet101',
+               'resnet152', 'wideresnet', 'lenet', 'magnetlenet', 'magnetfashion']
 dataset_names = ['cifar10', 'cifar100', 'svhn', 'mnist', 'fashionmnist', 'tinyimagenet']
 
-parser = argparse.ArgumentParser(description='CNN')
-parser.add_argument('--test_id', type=int, default=0, metavar='N',
-                    help='test id number to be used for filenames')
-parser.add_argument('--model', '-a', metavar='ARCH', default='resnet18',
-                    choices=model_names)
-parser.add_argument('--shallow-model', '-s', metavar='ARCH', default='magnetlenet',
-                    choices=magnet_names)
-parser.add_argument('--dataset', '-d', metavar='D', default='cifar10',
-                    choices=dataset_names)
-parser.add_argument('--folder', '-f', default='baseline',
-                    choices=['baseline', 'final_tests'])
-parser.add_argument('--batch_size', type=int, default=128, metavar='N',
-                    help='input batch size for training (default: 128)')
-parser.add_argument('--epochs', type=int, default=200, metavar='N',
-                    help='number of epochs to train (default: 20)')
-parser.add_argument('--no-cuda', action='store_true', default=False,
-                    help='enables CUDA training')
-parser.add_argument('--spld', action='store_true', default=False,
-                    help='enables CUDA training')
-parser.add_argument('--random', action='store_true', default=False,
-                    help='enables CUDA training')
-parser.add_argument('--seed', type=int, default=0, metavar='S',
-                    help='random seed (default: 1)')
-parser.add_argument('--num-classes', type=int, default=10, metavar='N',
-                    help='Number of classes')
-parser.add_argument('--max-iter', type=int, default=20, metavar='N',
-                    help='Number of clustering iterations')
-parser.add_argument('--learning_rate1', type=float, default=0.1, metavar='N',
-                    help='learning rate 1')
-parser.add_argument('--learning_rate2', type=float, default=1e-4, metavar='N',
-                    help='learning rate 2')
-parser.add_argument('--data_augmentation', action='store_true', default=False,
-                    help='augment data by flipping and cropping')
-parser.add_argument('--holepunch', action='store_true', default=False,
-                    help='adds random blobs to the original image')
-parser.add_argument('--n_holes', type=int, default=1, metavar='S',
-                    help='number of holes in image, if using swiss cheese or holepunch')
-parser.add_argument('--radius', type=int, default=8, metavar='S',
-                    help='radius ofthe holes')
-parser.add_argument('--dropout_rate', type=float, default=0.3, metavar='N',
-                    help='dropout rate')
-parser.add_argument('--square', action='store_true', default=False,
-                    help='use square instead of circle for hole')
-parser.add_argument('--bernoulli', action='store_true', default=False,
-                    help='add bernoulli noise')
-parser.add_argument('--en-scheduler', action='store_true', default=False,
-                    help='Enable LR scheduler')
-parser.add_argument('--magnet', action='store_true', default=False,
-                    help='Enable Magnet Loss')
-parser.add_argument('--spladvise', action='store_true', default=False,
-                    help='Enable SPL-ADVisE')
-parser.add_argument('--plot', action='store_true', default=False,
-                    help='Plot clustering')
+# Original SPL pace settings per dataset:
+# [examples per cluster (sets lambda), gamma, beta1 (lambda growth), beta2 (gamma growth)]
+SPL_DEFAULTS = {
+    'cifar10': [500, 5e-1, 1e-1, 1e-1],
+    'svhn': [500, 5e-1, 1e-1, 1e-1],
+    'mnist': [500, 5e-1, 1e-1, 1e-1],
+    'fashionmnist': [500, 5e-1, 1e-1, 1e-1],
+    'cifar100': [10, 5e-1, 1e-1, 1e-1],
+    'tinyimagenet': [10, 5e-1, 1e-1, 1e-1],
+}
+# Embedding CNN budget of the original code, in passes over the training set.
+EMBED_EPOCHS = {'mnist': 15, 'fashionmnist': 15, 'cifar10': 30, 'cifar100': 30,
+                'svhn': 30, 'tinyimagenet': 50}
 
-class CSVLogger():
-    def __init__(self, filename='log.csv', fieldnames=['epoch']):
 
-        self.filename = filename
-        self.csv_file = open(filename, 'w')
+def get_args(argv=None):
+    parser = argparse.ArgumentParser(description='SPL-ADVisE')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--random', action='store_true', help='random sampling baseline')
+    mode.add_argument('--spld', action='store_true', help='SPLD baseline (fixed clusters)')
+    mode.add_argument('--magnet', action='store_true', help='train only the magnet loss embedding')
+    mode.add_argument('--spladvise', action='store_true', help='SPL-ADVisE')
 
-        # Write model configuration at top of csv
-        writer = csv.writer(self.csv_file)
-        for arg in vars(args):
-            writer.writerow([arg, getattr(args, arg)])
-        writer.writerow([''])
+    parser.add_argument('--dataset', '-d', metavar='D', default='cifar10', choices=dataset_names)
+    parser.add_argument('--data-dir', default='./data', help='dataset root (default: ./data)')
+    parser.add_argument('--model', '-a', metavar='ARCH', default='resnet18', choices=model_names,
+                        help='student (classifier) CNN')
+    parser.add_argument('--shallow-model', '-s', metavar='ARCH', default='magnetlenet',
+                        choices=model_names, help='embedding CNN')
+    parser.add_argument('--embedding-dim', type=int, default=2,
+                        help='output size of the embedding CNN (default: 2)')
+    parser.add_argument('--batch-size', '--batch_size', dest='batch_size', type=int, default=128,
+                        help='student mini-batch size (default: 128)')
+    parser.add_argument('--epochs', type=int, default=200,
+                        help='student epochs; an SPL epoch is one pass over the selected subset')
+    parser.add_argument('--max-updates', type=int, default=0,
+                        help='stop the student after this many mini-batch updates (0: no limit)')
+    parser.add_argument('--learning-rate1', '--learning_rate1', dest='learning_rate1', type=float,
+                        default=0.1, help='student SGD learning rate (default: 0.1)')
+    parser.add_argument('--learning-rate2', '--learning_rate2', dest='learning_rate2', type=float,
+                        default=1e-4, help='embedding CNN Adam learning rate (default: 1e-4)')
+    parser.add_argument('--weight-decay', type=float, default=5e-4)
+    parser.add_argument('--en-scheduler', action='store_true',
+                        help='decay the student learning rate by 10x at --lr-milestones')
+    parser.add_argument('--lr-milestones', type=float, nargs='+', default=None,
+                        help='milestones in full-dataset epochs worth of updates '
+                             '(default: 80 120 for SVHN, 60 120 160 otherwise)')
+    parser.add_argument('--data-augmentation', '--data_augmentation', dest='data_augmentation',
+                        action='store_true', help='random crop (and flip, except digits)')
+    parser.add_argument('--dropout-rate', '--dropout_rate', dest='dropout_rate', type=float,
+                        default=0.3, help='WideResNet dropout rate')
 
-        self.writer = csv.DictWriter(self.csv_file, fieldnames=fieldnames)
-        self.writer.writeheader()
+    # Magnet loss / clustering
+    parser.add_argument('--k', type=int, default=8, help='k-means clusters per class')
+    parser.add_argument('--m', type=int, default=8, help='clusters per magnet mini-batch')
+    parser.add_argument('--d', type=int, default=8, help='examples per cluster in a magnet mini-batch')
+    parser.add_argument('--alpha', type=float, default=1.0, help='magnet loss margin')
+    parser.add_argument('--max-iter', type=int, default=20, help='k-means iterations')
+    parser.add_argument('--embed-iters', type=int, default=None,
+                        help='total embedding CNN iterations (default: 15/30/50 passes '
+                             'worth as in the original code; 8000 for SVHN)')
+    parser.add_argument('--embed-warmup-iters', type=int, default=1000,
+                        help='embedding iterations before the student starts (--spladvise)')
+    parser.add_argument('--embed-iters-per-epoch', type=int, default=500,
+                        help='embedding iterations between student epochs (--spladvise); '
+                             '0 trains the embedding fully before the student')
+    parser.add_argument('--refresh-interval', type=int, default=1000,
+                        help='embedding iterations between k-means refreshes')
 
-        self.csv_file.flush()
+    # Self-paced learning
+    parser.add_argument('--spl-per-cluster', type=float, default=None,
+                        help='initial number of selected examples per cluster (sets lambda)')
+    parser.add_argument('--spl-gamma', type=float, default=None, help='initial diversity weight gamma')
+    parser.add_argument('--spl-beta1', type=float, default=None, help='lambda growth per epoch')
+    parser.add_argument('--spl-beta2', type=float, default=None, help='gamma growth per epoch')
 
-    def writerow(self, row):
-        self.writer.writerow(row)
-        self.csv_file.flush()
+    parser.add_argument('--device', default='auto', choices=['auto', 'cuda', 'mps', 'cpu'])
+    parser.add_argument('--no-cuda', action='store_true', help='force CPU training')
+    parser.add_argument('--workers', type=int, default=2, help='data loader workers')
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--output-dir', default='results')
+    parser.add_argument('--plot', action='store_true', help='save embedding and loss plots')
+    parser.add_argument('--quiet', action='store_true', help='no progress bars')
+    args = parser.parse_args(argv)
 
-    def close(self):
-        self.csv_file.close()
+    spl = SPL_DEFAULTS[args.dataset]
+    for i, name in enumerate(['spl_per_cluster', 'spl_gamma', 'spl_beta1', 'spl_beta2']):
+        if getattr(args, name) is None:
+            setattr(args, name, spl[i])
+    if args.dataset == 'svhn':
+        # parameters from https://arxiv.org/pdf/1605.07146.pdf
+        args.learning_rate1 = 0.01
+        args.dropout_rate = 0.4
+    if args.model != 'wideresnet':
+        args.dropout_rate = 0.0
+    if args.lr_milestones is None:
+        args.lr_milestones = [80, 120] if args.dataset == 'svhn' else [60, 120, 160]
+    return args
 
-#CUDA_VISIBLE_DEVICES = 0
-args = parser.parse_args()
-args.cuda = not args.no_cuda and torch.cuda.is_available()
-cudnn.benchmark = True  # Should make training should go faster for large models
 
-if args.dataset =='svhn':
-    # parameters from https://arxiv.org/pdf/1605.07146.pdf
-    args.learning_rate1 = 0.01
-    args.data_augmentation = False
-    args.epochs = 160
-    args.dropout_rate = 0.4
+def get_device(args):
+    if args.no_cuda or args.device == 'cpu':
+        return torch.device('cpu')
+    if args.device in ('auto', 'cuda') and torch.cuda.is_available():
+        return torch.device('cuda')
+    if args.device in ('auto', 'mps') and torch.backends.mps.is_available():
+        return torch.device('mps')
+    if args.device != 'auto':
+        print('Requested device %s is not available, falling back to CPU' % args.device)
+    return torch.device('cpu')
 
-if args.model != 'wideresnet':
-    args.dropout_rate = 0.0
 
-torch.manual_seed(args.seed)
-if args.cuda:
-    torch.cuda.manual_seed(args.seed)
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
-if args.spld:
-    if not os.path.exists('spld_results'):
-        os.makedirs('spld_results')
-    if not os.path.exists('spld_results/baseline'):
-        os.makedirs('spld_results/baseline')
 
-    i = 0
-    while os.path.isfile('spld_results/' + args.folder + '/' + args.dataset + '_spld_log_' + str(i) + '.csv'):
-        i += 1
-    args.test_id = i
-    test_id = str(args.test_id)
+def get_targets(dataset):
+    for name in ('targets', 'labels'):
+        if hasattr(dataset, name):
+            t = getattr(dataset, name)
+            return t.cpu().numpy() if torch.is_tensor(t) else np.asarray(t)
+    raise AttributeError('dataset has no targets')
 
-    spld_logger = CSVLogger(filename='spld_results/' + args.folder + '/' + args.dataset + '_spld_log_' + test_id + '.csv', fieldnames=['epoch', 'train_acc', 'train_loss', 'test_acc', 'test_loss'])
 
-if args.spladvise:
-    if not os.path.exists('spl_advise_results'):
-        os.makedirs('spl_advise_results')
-    if not os.path.exists('spl_advise_results/baseline'):
-        os.makedirs('spl_advise_results/baseline')
-    if not os.path.exists('spl_advise_results/baseline/magnet'):
-        os.makedirs('spl_advise_results/baseline/magnet')
-
-    i = 0
-    while os.path.isfile('spl_advise_results/' + args.folder + '/' + args.dataset + '_spladvise_log_' + str(i) + '.csv'):
-        i += 1
-    args.test_id = i
-    test_id = str(args.test_id)
-
-    i = 0
-    while os.path.isfile('spl_advise_results/' + args.folder + '/magnet/' + args.dataset + '_spladvise_magnet_log_' + str(i) + '.csv'):
-        i += 1
-    args.test_id = i
-    test_id = str(args.test_id)
-
-    spladvise_logger = CSVLogger(filename='spl_advise_results/' + args.folder + '/' + args.dataset + '_spladvise_log_' + test_id + '.csv', fieldnames=['epoch', 'train_acc', 'train_loss', 'test_acc', 'test_loss'])
-    spladvise_magnet_logger = CSVLogger(filename='spl_advise_results/' + args.folder + '/magnet/' + args.dataset + '_spladvise_magnet_log_' + test_id + '.csv', fieldnames=['epoch', 'batch_loss'])
-
-if args.magnet:
-    if not os.path.exists('magnet_results'):
-        os.makedirs('magnet_results')
-    if not os.path.exists('magnet_results/baseline'):
-        os.makedirs('magnet_results/baseline')
-
-    i = 0
-    while os.path.isfile('magnet_results/' + args.folder + '/' + args.dataset + '_magnet_log_' + str(i) + '.csv'):
-        i += 1
-    args.test_id = i
-    test_id = str(args.test_id)
-
-    magnet_logger = CSVLogger(filename='magnet_results/' + args.folder + '/' + args.dataset + '_magnet_log_' + test_id + '.csv', fieldnames=['epoch', 'batch_loss'])
-
-if args.random:
-    if not os.path.exists('random_results'):
-        os.makedirs('random_results')
-    if not os.path.exists('random_results/baseline'):
-        os.makedirs('random_results/baseline')
-
-    i = 0
-    while os.path.isfile('random_results/' + args.folder + '/' + args.dataset + '_random_log_' + str(i) + '.csv'):
-        i += 1
-    args.test_id = i
-    test_id = str(args.test_id)
-
-    random_logger = CSVLogger(filename='random_results/' + args.folder + '/' + args.dataset + '_random_log_' + test_id + '.csv', fieldnames=['epoch', 'train_acc', 'train_loss', 'test_acc', 'test_loss'])
-
-print (args)
-use_cuda = not args.no_cuda and torch.cuda.is_available()
-
-torch.manual_seed(args.seed)
-
-device = torch.device("cuda" if use_cuda else "cpu")
-
-# Image Preprocessing
-if args.dataset == 'svhn':
-    normalize = transforms.Normalize(mean=[x / 255.0 for x in[109.9, 109.7, 113.8]],
-                                     std=[x / 255.0 for x in [50.1, 50.6, 50.8]])
-elif args.dataset in ['cifar10', 'cifar100']:
-    normalize = transforms.Normalize(mean=[x / 255.0 for x in [125.3, 123.0, 113.9]],
-                                     std=[x / 255.0 for x in [63.0, 62.1, 66.7]])
-elif args.dataset in ['mnist', 'fashionmnist']:
-    normalize = transforms.Normalize((0.1307,), (0.3081,))
-
-train_transform = transforms.Compose([])
-
-if args.data_augmentation:
+def build_datasets(args):
+    """Returns train set, train set with test-time transform (for loss and
+    embedding passes), test set, number of classes, channels, image size."""
+    root = args.data_dir
     if args.dataset in ['mnist', 'fashionmnist']:
-        train_transform.transforms.append(transforms.RandomCrop(28, padding=4))
-    elif args.dataset == 'tinyimagenet':
-        train_transform.transforms.append(transforms.RandomCrop(32, padding=8))
+        mean_std = ((0.1307,), (0.3081,))
+        channels, size, num_classes = 1, 28, 10
+    elif args.dataset == 'svhn':
+        mean_std = ([x / 255.0 for x in [109.9, 109.7, 113.8]], [x / 255.0 for x in [50.1, 50.6, 50.8]])
+        channels, size, num_classes = 3, 32, 10
+    elif args.dataset in ['cifar10', 'cifar100']:
+        mean_std = ([x / 255.0 for x in [125.3, 123.0, 113.9]], [x / 255.0 for x in [63.0, 62.1, 66.7]])
+        channels, size, num_classes = 3, 32, 10 if args.dataset == 'cifar10' else 100
     else:
-        train_transform.transforms.append(transforms.RandomCrop(32, padding=4))
+        mean_std = ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+        channels, size, num_classes = 3, 64, 200
+    normalize = transforms.Normalize(*mean_std)
 
-    train_transform.transforms.append(transforms.RandomHorizontalFlip())
+    train_transform = []
+    if args.data_augmentation:
+        train_transform.append(transforms.RandomCrop(size, padding=size // 8))
+        if args.dataset not in ['mnist', 'svhn']:
+            # Flipping digits changes their meaning.
+            train_transform.append(transforms.RandomHorizontalFlip())
+    train_transform = transforms.Compose(train_transform + [transforms.ToTensor(), normalize])
+    test_transform = transforms.Compose([transforms.ToTensor(), normalize])
 
-train_transform.transforms.append(transforms.ToTensor())
-train_transform.transforms.append(normalize)
+    if args.dataset in ['mnist', 'fashionmnist', 'cifar10', 'cifar100']:
+        cls = {'mnist': datasets.MNIST, 'fashionmnist': datasets.FashionMNIST,
+               'cifar10': datasets.CIFAR10, 'cifar100': datasets.CIFAR100}[args.dataset]
+        train_dataset = cls(root=root, train=True, transform=train_transform, download=True)
+        test_dataset = cls(root=root, train=False, transform=test_transform, download=True)
+    elif args.dataset == 'svhn':
+        train_dataset = datasets.SVHN(root=root, split='train', transform=train_transform, download=True)
+        extra_dataset = datasets.SVHN(root=root, split='extra', transform=train_transform, download=True)
+        # Combine both training splits, as is common practice for SVHN
+        train_dataset.data = np.concatenate([train_dataset.data, extra_dataset.data], axis=0)
+        train_dataset.labels = np.concatenate([train_dataset.labels, extra_dataset.labels], axis=0)
+        test_dataset = datasets.SVHN(root=root, split='test', transform=test_transform, download=True)
+    else:
+        # Expects tiny-imagenet-200 with val/ reorganized into class folders.
+        train_dataset = datasets.ImageFolder(os.path.join(root, 'tiny-imagenet-200', 'train'),
+                                             transform=train_transform)
+        test_dataset = datasets.ImageFolder(os.path.join(root, 'tiny-imagenet-200', 'val'),
+                                            transform=test_transform)
 
-if args.holepunch:
-    train_transform.transforms.append(HolePunch(n_holes=args.n_holes, radius=args.radius, square=args.square))
-if args.bernoulli:
-    train_transform.transforms.append(BernoulliNoise(p=0.5))
+    train_eval_dataset = copy.copy(train_dataset)
+    train_eval_dataset.transform = test_transform
+    return train_dataset, train_eval_dataset, test_dataset, num_classes, channels, size
 
 
-test_transform = transforms.Compose([
-    transforms.ToTensor(),
-    normalize])
+def build_model(name, num_outputs, channels, size, args):
+    if name.startswith('resnet'):
+        ctor = {'resnet18': PreActResNet18, 'resnet34': PreActResNet34, 'resnet50': PreActResNet50,
+                'resnet101': PreActResNet101, 'resnet152': PreActResNet152}[name]
+        return ctor(channels=channels, num_classes=num_outputs)
+    if name == 'vgg':
+        return VGG(depth=16, num_classes=num_outputs, channels=channels)
+    if name == 'wideresnet':
+        if args.dataset == 'svhn':
+            return Wide_ResNet(depth=16, widen_factor=8, dropout_rate=args.dropout_rate,
+                               num_classes=num_outputs, channels=channels)
+        return Wide_ResNet(depth=28, widen_factor=10, dropout_rate=args.dropout_rate,
+                           num_classes=num_outputs, channels=channels)
+    if name == 'lenet':
+        return LeNet(num_outputs, channels=channels, image_size=size)
+    if name == 'magnetlenet':
+        return MagnetLeNet(num_outputs, channels=channels, image_size=size)
+    if name == 'magnetfashion':
+        return FashionSimpleNet(num_outputs, channels=channels, image_size=size)
+    raise ValueError(name)
 
-if args.dataset == 'mnist':
-    num_classes = 10
-    num_channels = 1
-    train_dataset = datasets.MNIST(root='./data',
-                            train=True,
-                            transform=train_transform,
-                            download=True)
 
-    test_dataset = datasets.MNIST(root='./data',
-                            train=False,
-                            transform=test_transform,
-                            download=True)
-
-elif args.dataset == 'fashionmnist':
-    num_classes = 10
-    num_channels = 1
-    train_dataset = FashionMNIST(root='./data/fashionmnist',
-                            train=True,
-                            transform=train_transform,
-                            download=True)
-
-    test_dataset = FashionMNIST(root='./data/fashionmnist',
-                            train=False,
-                            transform=test_transform,
-                            download=True)
-elif args.dataset == 'cifar10':
-    num_classes = 10
-    num_channels = 3
-    train_dataset = datasets.CIFAR10(root='./data',
-                                     train=True,
-                                     transform=train_transform,
-                                     download=True)
-
-    test_dataset = datasets.CIFAR10(root='./data',
-                                    train=False,
-                                    transform=test_transform,
-                                    download=True)
-
-elif args.dataset == 'cifar100':
-    num_classes = 100
-    num_channels = 3
-    train_dataset = datasets.CIFAR100(root='./data',
-                                      train=True,
-                                      transform=train_transform,
-                                      download=True)
-
-    test_dataset = datasets.CIFAR100(root='./data',
-                                     train=False,
-                                     transform=test_transform,
-                                     download=True)
-
-elif args.dataset == 'svhn':
-    num_classes = 10
-    num_channels = 3
-    train_dataset = datasets.SVHN(root='./data',
-                                  split='train',
-                                  transform=train_transform,
-                                  download=True)
-
-    extra_dataset = datasets.SVHN(root='./data',
-                                  split='extra',
-                                  transform=train_transform,
-                                  download=True)
-
-    # Combine both training splits, as is common practice for SVHN
-    data = np.concatenate([train_dataset.data, extra_dataset.data], axis=0)
-    labels = np.concatenate([train_dataset.labels, extra_dataset.labels], axis=0)
-    train_dataset.data = data
-    train_dataset.labels = labels
-
-    test_dataset = datasets.SVHN(root='./data',
-                                 split='test',
-                                 transform=test_transform,
-                                 download=True)
-
-elif args.dataset == 'tinyimagenet':
-    num_classes = 200
-    num_channels = 3
-
-    train_dataset = datasets.ImageFolder(root='./data/tiny-imagenet-200/train',
-                                        transform=train_trainsform)
-    test_dataset = torchvision.datasets.ImageFolder(root='./data/tiny-imagenet-200/test',
-                                                    transform=test_transform)
-
-def encode_onehot(labels, n_classes):
-    '''
-        One hot encode the labels, which is used for calculating the
-        loss per sample
-    '''
-    onehot = torch.FloatTensor(labels.size()[0], n_classes)
-    labels = labels.data
-
-    if labels.is_cuda:
-        onehot = onehot.cuda()
-
-    onehot.zero_()
-    onehot.scatter_(1, labels.view(-1, 1), 1)
-
-    return onehot
-
-def test(cnn, loader):
-    loss_func = nn.CrossEntropyLoss(size_average=False).cuda()
-
+@torch.no_grad()
+def test(cnn, loader, device):
     cnn.eval()    # Change model to 'eval' mode (BN uses moving mean/var).
-    correct = 0.
-    total = 0.
+    correct = 0
+    total = 0
     test_loss = 0.
     for images, labels in loader:
-        #if args.dataset == 'svhn':
-        #    labels = labels.type_as(torch.LongTensor()).view(-1) - 1
-
-        images = Variable(images, requires_grad=False).cuda()
-        labels = Variable(labels, requires_grad=False).cuda()
+        images, labels = images.to(device), labels.to(device)
         pred, _ = cnn(images)
-        test_loss += loss_func(pred, labels).data[0]
-        pred = torch.max(pred.data, 1)[1]
+        test_loss += F.cross_entropy(pred, labels, reduction='sum').item()
+        correct += (pred.argmax(dim=1) == labels).sum().item()
         total += labels.size(0)
-        correct += (pred == labels.data).sum()
-    val_acc = correct / total
-    val_loss = test_loss / total
     cnn.train()
-    return val_acc, val_loss
+    return correct / total, test_loss / total
 
-if args.model == 'resnet18':
-    cnn = PreActResNet18(channels=num_channels, num_classes=num_classes)
-elif args.model == 'resnet34':
-    cnn = PreActResNet34(channels=num_channels, num_classes=num_classes)
-elif args.model == 'resnet50':
-    cnn = PreActResNet50(channels=num_channels, num_classes=num_classes)
-elif args.model == 'resnet101':
-    cnn = PreActResNet101(channels=num_channels, num_classes=num_classes)
-elif args.model == 'resnet152':
-    cnn = PreActResNet152(channels=num_channels, num_classes=num_classes)
-elif args.model == 'vgg':
-    cnn = VGG(depth=16, num_classes=num_classes, channels=num_channels)
-elif args.model == 'wideresnet':
-    if args.dataset == 'svhn':
-        cnn = Wide_ResNet(depth=16, num_classes=num_classes, widen_factor=8, dropout_rate=args.dropout_rate)
-    else:
-        cnn = Wide_ResNet(depth=28, num_classes=num_classes, widen_factor=10, dropout_rate=args.dropout_rate)
-elif args.model == 'lenet':
-    cnn = LeNet()
-elif args.model == 'magnetlenet':
-    cnn = MagnetLeNet(num_classes)
-elif args.model == 'magnetfashion':
-    cnn = FashionSimpleNet(num_classes)
 
-if args.spladvise or args.magnet:
-    if args.shallow_model == 'resnet18':
-        num_classes = 2
-        shallow_net = PreActResNet18(channels=num_channels, num_classes=num_classes)
-    elif args.shallow_model == 'resnet34':
-        num_classes = 2
-        shallow_net = PreActResNet34(channels=num_channels, num_classes=num_classes)
-    elif args.shallow_model == 'resnet50':
-        num_classes = 2
-        shallow_net = PreActResNet50(channels=num_channels, num_classes=num_classes)
-    elif args.shallow_model == 'resnet101':
-        num_classes = 2
-        shallow_net = PreActResNet101(channels=num_channels, num_classes=num_classes)
-    elif args.shallow_model == 'resnet152':
-        num_classes = 2
-        shallow_net = PreActResNet152(channels=num_channels, num_classes=num_classes)
-    elif args.shallow_model == 'vgg':
-        num_classes = 2
-        shallow_net = VGG(depth=16, num_classes=num_classes, channels=num_channels)
-    elif args.shallow_model == 'wideresnet':
-        if args.dataset == 'svhn':
-            num_classes = 2
-            shallow_net = Wide_ResNet(depth=16, num_classes=num_classes, widen_factor=8, dropout_rate=args.dropout_rate)
-        else:
-            num_classes = 2
-            shallow_net = Wide_ResNet(depth=28, num_classes=num_classes, widen_factor=10, dropout_rate=args.dropout_rate)
-    elif args.shallow_model == 'magnetlenet':
-        num_classes = 2
-        shallow_net = MagnetLeNet(num_classes)
-    elif args.shallow_model == 'magnetfashion':
-        num_classes = 2
-        shallow_net = FashionSimpleNet(num_classes)
+@torch.no_grad()
+def nearest_centroid_accuracy(net, loader, builder, device):
+    """Test accuracy of the embedding when each test example takes the class
+    of its nearest k-means centroid (a cheap check that the embedding learns)."""
+    reps = compute_reps(net, loader, device)
+    labels = get_targets(loader.dataset)
+    d2 = ((reps[:, None, :] - builder.centroids[None, :, :]) ** 2).sum(axis=2)
+    pred = builder.get_class_ind(d2.argmin(axis=1))
+    return float((pred == labels).mean())
 
-if not args.spladvise:
-    cnn = torch.nn.DataParallel(cnn).cuda()
-    criterion = nn.CrossEntropyLoss().cuda()
 
-# if args.dataset in ['cifar10', 'cifar100', 'svhn']:
-cnn_optimizer = torch.optim.SGD(cnn.parameters(), lr=args.learning_rate1,
-                                momentum=0.9, nesterov=True, weight_decay=5e-4)
-# else:
-#     cnn_optimizer = torch.optim.Adam(cnn.parameters(), lr=args.learning_rate)
+class Embedding(object):
+    """Embedding CNN trained with the magnet loss (Algorithm 1)."""
 
-if args.dataset == 'svhn':
-    scheduler = MultiStepLR(cnn_optimizer, milestones=[80, 120], gamma=0.1)
-else:
-    scheduler = MultiStepLR(cnn_optimizer, milestones=[23400, 46800, 62400], gamma=0.1)
+    def __init__(self, args, net, train_dataset, train_eval_loader, test_loader, labels, device,
+                 logger=None):
+        self.args = args
+        self.net = net.to(device)
+        self.device = device
+        self.train_dataset = train_dataset
+        self.train_eval_loader = train_eval_loader
+        self.test_loader = test_loader
+        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=args.learning_rate2)
+        self.loss_fn = MagnetLoss(alpha=args.alpha)
+        self.builder = ClusterBatchBuilder(labels, args.k, args.m, args.d, seed=args.seed)
+        self.iters = 0
+        self.losses = []
+        self.logger = logger
+        self.refresh()
 
-if args.spld:
-    train_sampler = SubsetSequentialSampler(range(len(train_dataset)), range(len(train_dataset)))
-    train_loader = DataLoader(train_dataset,
-                             batch_size=args.batch_size,
-                             shuffle=False,
-                             num_workers=4,
-                             pin_memory=True,
-                             sampler=train_sampler)
+    def refresh(self):
+        """Re-index the training set with k-means on the current embedding."""
+        reps = compute_reps(self.net, self.train_eval_loader, self.device)
+        self.builder.update_clusters(reps, max_iter=self.args.max_iter)
+        return reps
 
-    test_loader = DataLoader(test_dataset,
-                            batch_size=args.batch_size,
-                            shuffle=False,
-                            pin_memory=True,
-                            num_workers=4)
+    def train(self, n_iters, quiet=False):
+        self.net.train()
+        a = self.args
+        bar = tqdm(range(n_iters), desc='embedding', disable=quiet, leave=False)
+        chunk = []
+        for _ in bar:
+            idx, batch_classes = self.builder.gen_batch()
+            images = torch.stack([self.train_dataset[i][0] for i in idx]).to(self.device)
+            emb, _ = self.net(images)
+            loss, example_losses = self.loss_fn(emb, batch_classes, a.m, a.d, a.alpha)
+            self.optimizer.zero_grad()
+            loss.backward()
+            self.optimizer.step()
+            self.builder.update_losses(idx, example_losses)
 
-    batch_train_inds = np.random.choice(range(len(train_dataset)), len(train_dataset), replace=False)
-    train_loader.sampler.batch_indices = batch_train_inds
-    #pdb.set_trace()
-    k = 8
-    m = 8
-    d = 8
+            self.iters += 1
+            self.losses.append(loss.item())
+            chunk.append(loss.item())
+            bar.set_postfix(magnetloss='%.3f' % np.mean(chunk[-100:]))
+            if a.refresh_interval and self.iters % a.refresh_interval == 0:
+                self.refresh()
+                self.log(np.mean(chunk))
+        return float(np.mean(chunk)) if chunk else float('nan')
 
+    def train_and_refresh(self, n_iters, quiet=False):
+        """Train, then make sure the cluster index reflects the final weights."""
+        mean_loss = self.train(n_iters, quiet=quiet)
+        if not self.args.refresh_interval or self.iters % self.args.refresh_interval != 0:
+            self.refresh()
+            self.log(mean_loss)
+        return mean_loss
+
+    def log(self, mean_loss):
+        acc = nearest_centroid_accuracy(self.net, self.test_loader, self.builder, self.device)
+        print('  embedding iter %d: magnet loss %.4f, nearest-centroid test acc %.4f'
+              % (self.iters, mean_loss, acc), flush=True)
+        if self.logger is not None:
+            self.logger.writerow({'iteration': self.iters, 'magnet_loss': '%.5f' % mean_loss,
+                                  'centroid_test_acc': '%.5f' % acc})
+        return acc
+
+
+def make_output(args, mode):
+    out_dir = os.path.join(args.output_dir, mode)
+    os.makedirs(out_dir, exist_ok=True)
+    i = 0
+    while os.path.isfile(os.path.join(out_dir, '%s_%s_log_%d.csv' % (args.dataset, mode, i))):
+        i += 1
+    return os.path.join(out_dir, '%s_%s' % (args.dataset, mode)), i
+
+
+def run_student(args, mode, cnn, train_dataset, train_eval_loader, test_loader, device,
+                builder=None, embedding=None):
+    """Train the student CNN with random sampling or self-paced selection."""
+    prefix, run_id = make_output(args, mode)
+    logger = CSVLogger('%s_log_%d.csv' % (prefix, run_id),
+                       ['epoch', 'updates', 'n_selected', 'train_acc', 'train_loss',
+                        'test_acc', 'test_loss', 'lr', 'time'], args)
+    cnn = cnn.to(device)
+    optimizer = torch.optim.SGD(cnn.parameters(), lr=args.learning_rate1, momentum=0.9,
+                                nesterov=True, weight_decay=args.weight_decay)
+    n_train = len(train_dataset)
+    full_epoch_steps = math.ceil(n_train / args.batch_size)
+    milestones = [int(m * full_epoch_steps) for m in args.lr_milestones]
+
+    # Epoch 0 always uses the whole (shuffled) training set; SPL then selects.
+    sampler = SubsetRandomSampler(np.arange(n_train))
+    loader_kw = dict(num_workers=args.workers, pin_memory=device.type == 'cuda',
+                     persistent_workers=args.workers > 0)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, sampler=sampler, **loader_kw)
+
+    per_cluster, gamma = args.spl_per_cluster, args.spl_gamma
     updates = 0
-    num_samples = 0
-
-    epoch_steps = int(ceil(len(train_dataset)) / args.batch_size)
-    n_steps = epoch_steps * 15
-
-    if args.dataset in ['cifar10', 'svhn']:
-        spld_params = [500, 5e-1, 1e-1, 1e-1]
-    elif args.dataset in ['mnist', 'fashionmnist']:
-        #spld_params = [500, 1e-3, 5e-2, 1e-1]
-        spld_params = [500, 5e-1, 1e-1, 1e-1]
-    elif args.dataset in ['cifar100']:
-        spld_params = [10, 5e-1, 1e-1, 1e-1]
-
-    if args.dataset == 'svhn':
-        labels = train_dataset.labels
-        labels = np.hstack(labels)
-        #pdb.set_trace()
-    else:
-        labels = getattr(train_dataset, 'train_labels')
-        #pdb.set_trace()
-    if args.dataset == 'svhn':
-        initial_reps = compute_reps(cnn, train_dataset, 4680, device)
-    else:
-        initial_reps = compute_reps(cnn, train_dataset, 400, device)
-
-    batch_builder = ClusterBatchBuilder(labels, k, m, d)
-    batch_builder.update_clusters(initial_reps, max_iter=args.max_iter)
-
-    for i in range(n_steps):
-        loss_vec = np.array([])
-        xentropy_loss_avg = 0.
-        xentropy_loss_extrap_avg = 0.
-        correct = 0.
-        total = 0.
-
-        progress_bar = tqdm(train_loader)
-        for batch_idx, (images, labels) in enumerate(progress_bar):
-            progress_bar.set_description('Epoch ' + str(updates))
-
-            # if args.dataset == 'svhn':
-            #     labels = labels.type_as(torch.LongTensor()).view(-1) - 1
-
-            images = Variable(images).cuda()
-            labels = Variable(labels).cuda()
-
-            cnn.zero_grad()
-            pred, features = cnn(images)
-
-            # Compute the loss for each sample in the minibatch
-            onehot_target = Variable(encode_onehot(labels, args.num_classes))
-            xentropy_loss_vector = -1 * torch.sum(torch.log(F.softmax(pred))
-                                                                * onehot_target,
-                                                            dim=1,
-                                                            keepdim=True)
-
-            # Sum minibatch loss vector
-            loss_vec = np.append(loss_vec,
-                                    xentropy_loss_vector.data.cpu().numpy())
-            xentropy_loss_vector_sum = xentropy_loss_vector.sum()
-
-            # Average minibatch loss vector
-            xentropy_loss_vector_mean = xentropy_loss_vector.mean()
-            xentropy_loss_avg += xentropy_loss_vector_mean.data[0]
-            #pdb.set_trace()
-            # Backward
-            xentropy_loss_vector_mean.backward()
-            cnn_optimizer.step()
-
-            # Calculate running average of accuracy
-            _, pred = torch.max(pred.data, 1)
-            total += labels.size(0)
-            correct += (pred == labels.data).sum()
-            accuracy = correct / total
-
-            start = batch_idx * images.size(0)
-            stop = start + images.size(0)
-            #pdb.set_trace()
-            progress_bar.set_postfix(
-                xentropy='%.3f' % (xentropy_loss_avg / (batch_idx + 1)),
-                acc='%.3f' % accuracy)
-
-            batch_builder.update_losses(batch_train_inds[start:stop],
-                                    xentropy_loss_vector.squeeze(), 'spld')
-
-            updates += 1
-
-        torchvision.utils.save_image(images.data, 'spld_results/' + args.folder + '/' + args.dataset + '_spld_log_' + test_id + '.jpg', normalize=True)
-
-        test_acc, test_loss = test(cnn, test_loader)
-        tqdm.write('test_acc: %.3f' % (test_acc))
-
-        row = {'epoch': str(updates), 'train_acc': str(accuracy), 'train_loss': str(xentropy_loss_avg / (updates)), 'test_acc': str(test_acc), 'test_loss': str(test_loss)}
-        spld_logger.writerow(row)
-
-        if args.en_scheduler:
-            scheduler.step(updates)
-
-        batch_train_inds = batch_builder.gen_batch_spl(spld_params[0], spld_params[1], args.batch_size)
-        #np.random.shuffle(batch_train_inds)
-        train_loader.sampler.batch_indices = batch_train_inds.astype(np.int32)
-
-        # Increase the learning pace
-        spld_params[0] *= (1+spld_params[2])
-        spld_params[0] = int(round(spld_params[0]))
-        spld_params[1] *= (1+spld_params[3])
-
-        if args.dataset == 'cifar10':
-            if updates >= 200*390:
-                break
-        elif args.dataset in ['mnist','fashionmnist']:
-            if updates >= 60*390:
-                break
-
-        # if i > 0 and i % 10 == 0:
-        #   print("Refreshing clusters")
-        #   reps = compute_reps(cnn, train_dataset, 400)
-        #   batch_builder.update_clusters(reps)
-    spld_logger.close()
-
-if args.random:
-    # Data Loader (Input Pipeline)
-    train_loader = torch.utils.data.DataLoader(dataset=train_dataset,
-                                               batch_size=args.batch_size,
-                                               shuffle=True,
-                                               pin_memory=True,
-                                               num_workers=2)
-
-    test_loader = torch.utils.data.DataLoader(dataset=test_dataset,
-                                              batch_size=args.batch_size,
-                                              shuffle=False,
-                                              pin_memory=True,
-                                              num_workers=2)
-    real_samples = None
-    feature_samples1 = None
-    feature_samples2 = None
-
-    updates = 0
-
+    start = time.time()
     for epoch in range(args.epochs):
-
-        xentropy_loss_avg = 0.
-        xentropy_loss_extrap_avg = 0.
-        correct = 0.
-        total = 0.
-
-        progress_bar = tqdm(train_loader)
-        for i, (images, labels) in enumerate(progress_bar):
-            progress_bar.set_description('Epoch ' + str(updates))
-
-            #if args.dataset == 'svhn':
-            #    labels = labels.type_as(torch.LongTensor()).view(-1) - 1
-
-            images = Variable(images).to(device)
-            labels = Variable(labels).to(device)
-            #pdb.set_trace()
-            cnn.zero_grad()
+        cnn.train()
+        loss_sum, correct, total = 0., 0, 0
+        bar = tqdm(train_loader, desc='epoch %d' % epoch, disable=args.quiet, leave=False)
+        for images, labels in bar:
+            lr = args.learning_rate1
+            if args.en_scheduler:
+                lr *= 0.1 ** sum(updates >= m for m in milestones)
+            for group in optimizer.param_groups:
+                group['lr'] = lr
+            images, labels = images.to(device), labels.to(device)
             pred, _ = cnn(images)
+            loss = F.cross_entropy(pred, labels)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
 
-            xentropy_loss = criterion(pred, labels)
-            #pdb.set_trace()
-            xentropy_loss.backward()
-            cnn_optimizer.step()
-            xentropy_loss_avg += xentropy_loss.data[0]
-
-            # Calculate running average of accuracy
-            _, pred = torch.max(pred.data, 1)
+            loss_sum += loss.item() * labels.size(0)
+            correct += (pred.argmax(dim=1) == labels).sum().item()
             total += labels.size(0)
-            correct += (pred == labels.data).sum()
-            accuracy = correct / total
-
-            progress_bar.set_postfix(
-                xentropy='%.3f' % (xentropy_loss_avg / (i + 1)),
-                acc='%.3f' % accuracy)
-
             updates += 1
-
-        torchvision.utils.save_image(images.data, 'random_results/' + args.folder + '/' + args.dataset + '_random_log_' + test_id + '.jpg', normalize=True)
-
-        test_acc, test_loss = test(cnn, test_loader)
-        tqdm.write('test_acc: %.3f' % (test_acc))
-
-        row = {'epoch': str(updates), 'train_acc': str(accuracy), 'train_loss': str(xentropy_loss_avg / (updates)), 'test_acc': str(test_acc), 'test_loss': str(test_loss)}
-        random_logger.writerow(row)
-
-        if args.en_scheduler:
-            scheduler.step(updates)
-
-        # row = {'epoch': str(updates), 'train_acc': str(accuracy), 'train_loss': str(xentropy_loss_avg), 'test_acc': str(test_acc), 'test_loss': str(test_loss)}
-        # random_logger.writerow(row)
-
-        if args.dataset in ['cifar10', 'cifar100']:
-            if updates >= 200*390:
-                break
-        elif args.dataset in ['mnist','fashionmnist']:
-            if updates >= 60*390:
+            bar.set_postfix(xentropy='%.3f' % (loss_sum / total), acc='%.3f' % (correct / total))
+            if args.max_updates and updates >= args.max_updates:
                 break
 
-        #print(str(cnn_optimizer.param_groups[0]['lr']))
-    #torch.save(cnn.state_dict(), 'checkpoints/baseline_' + test_id + '.pt')
-    random_logger.close()
+        test_acc, test_loss = test(cnn, test_loader, device)
+        row = {'epoch': epoch, 'updates': updates, 'n_selected': len(sampler.indices),
+               'train_acc': '%.5f' % (correct / total), 'train_loss': '%.5f' % (loss_sum / total),
+               'test_acc': '%.5f' % test_acc, 'test_loss': '%.5f' % test_loss,
+               'lr': lr, 'time': '%.1f' % (time.time() - start)}
+        logger.writerow(row)
+        print('[%s] epoch %d updates %d selected %d | train loss %.4f acc %.4f | '
+              'test loss %.4f acc %.4f | %.0fs'
+              % (mode, epoch, updates, len(sampler.indices), loss_sum / total, correct / total,
+                 test_loss, test_acc, time.time() - start), flush=True)
+        if args.max_updates and updates >= args.max_updates:
+            break
 
-if args.magnet:
-    shallow_net = torch.nn.DataParallel(shallow_net).to(device)
-    args.batch_size = 64
-    n_train = len(train_dataset)
-    train_sampler = SubsetSequentialSampler(range(len(train_dataset)), range(args.batch_size))
-    train_loader = DataLoader(train_dataset,
-                             batch_size=args.batch_size,
-                             shuffle=False,
-                             num_workers=1,
-                             sampler=train_sampler)
+        if builder is not None:
+            if embedding is not None:
+                # Keep training the embedding alongside the student, then take
+                # the clusters of the updated embedding (Algorithm 2, step 6).
+                remaining = args.embed_iters - embedding.iters
+                n_iters = min(args.embed_iters_per_epoch, max(remaining, 0))
+                if n_iters > 0:
+                    embedding.train_and_refresh(n_iters, quiet=args.quiet)
+            # Rank every training example by its loss under the current student.
+            losses = compute_losses(cnn, train_eval_loader, device)
+            n_select = min(n_train, int(round(per_cluster * builder.n_clusters)))
+            sampler.indices = spld_select(losses, builder.cluster_assignments, n_select, gamma)
+            # Increase the learning pace.
+            per_cluster *= (1 + args.spl_beta1)
+            gamma *= (1 + args.spl_beta2)
 
-    test_loader = DataLoader(test_dataset,
-                            batch_size=args.batch_size,
-                            shuffle=True,
-                            num_workers=1)
+    logger.close()
+    return test_acc
 
-    k = 8
-    m = 8
-    d = 8
-    alpha = 1.0
 
-    cnn_optimizer = torch.optim.Adam(shallow_net.parameters(), lr=args.learning_rate2)
-    minibatch_magnet_loss = MagnetLoss(device=device)
+def main(argv=None):
+    args = get_args(argv)
+    device = get_device(args)
+    seed_everything(args.seed)
+    print(args)
+    print('device:', device)
 
-    if args.dataset == 'svhn':
-        labels = train_dataset.labels
+    train_dataset, train_eval_dataset, test_dataset, num_classes, channels, size = build_datasets(args)
+    labels = get_targets(train_dataset)
+    eval_kw = dict(batch_size=500, shuffle=False, num_workers=args.workers,
+                   persistent_workers=args.workers > 0)
+    train_eval_loader = DataLoader(train_eval_dataset, **eval_kw)
+    test_loader = DataLoader(test_dataset, **eval_kw)
+
+    if args.embed_iters is None:
+        if args.dataset == 'svhn':
+            args.embed_iters = 8000
+        else:
+            args.embed_iters = EMBED_EPOCHS[args.dataset] * math.ceil(len(train_dataset) / (args.m * args.d))
+
+    if args.random:
+        cnn = build_model(args.model, num_classes, channels, size, args)
+        run_student(args, 'random', cnn, train_dataset, train_eval_loader, test_loader, device)
+
+    elif args.spld:
+        cnn = build_model(args.model, num_classes, channels, size, args).to(device)
+        # SPLD baseline: fixed clusters of the student's initial outputs.
+        builder = ClusterBatchBuilder(labels, args.k, args.m, args.d, seed=args.seed)
+        builder.update_clusters(compute_reps(cnn, train_eval_loader, device), max_iter=args.max_iter)
+        run_student(args, 'spld', cnn, train_dataset, train_eval_loader, test_loader, device,
+                    builder=builder)
+
     else:
-        labels = getattr(train_dataset, 'train_labels')
+        mode = 'magnet' if args.magnet else 'spladvise'
+        prefix, run_id = make_output(args, mode + '_embedding')
+        magnet_logger = CSVLogger('%s_log_%d.csv' % (prefix, run_id),
+                                  ['iteration', 'magnet_loss', 'centroid_test_acc'], args)
+        shallow_net = build_model(args.shallow_model, args.embedding_dim, channels, size, args)
+        embedding = Embedding(args, shallow_net, train_dataset, train_eval_loader, test_loader,
+                              labels, device, logger=magnet_logger)
+        if args.magnet or args.embed_iters_per_epoch == 0:
+            warmup = args.embed_iters
+        else:
+            warmup = min(args.embed_warmup_iters, args.embed_iters)
+        embedding.train_and_refresh(warmup, quiet=args.quiet)
 
-    if args.dataset == 'svhn':
-        initial_reps = compute_reps(shallow_net, train_dataset, 4680, device)
-    else:
-        initial_reps = compute_reps(shallow_net, train_dataset, 400, device)
-
-    batch_builder = ClusterBatchBuilder(labels, k, m, d)
-    batch_builder.update_clusters(initial_reps, max_iter=args.max_iter)
-
-    batch_losses = []
-
-    batch_example_inds, batch_class_inds = batch_builder.gen_batch()
-    train_loader.sampler.batch_indices = batch_example_inds
-
-    if args.dataset in ['mnist', 'fashionmnist']:
-        n_epochs = 15
-    elif args.dataset in ['cifar10', 'cifar100', 'svhn']:
-        n_epochs = 30
-    elif args.dataset in ['tinyimagenet']:
-        n_epochs = 50
-
-    epoch_steps = int(ceil(float(len(train_dataset) / args.batch_size)))
-    #epoch_steps = len(train_loader)
-    n_steps = epoch_steps * n_epochs
-    cluster_refresh_interval = epoch_steps
-
-    _ = cnn.train()
-    updates = 0
-
-    progress_bar = tqdm(range(n_steps))
-    for i in progress_bar:
-        batch_loss_avg = 0.
-
-        for batch_idx, (images, targets) in enumerate(train_loader):
-            #progress_bar.set_description('Epoch ' + str(updates))
-            images = Variable(images).cuda()
-            targets = Variable(targets).cuda()
-
-            shallow_net.zero_grad()
-            pred, _ = shallow_net(images)
-
-            batch_loss, batch_example_losses = minibatch_magnet_loss(pred,
-                                                                    batch_class_inds,
-                                                                    m,
-                                                                    d,
-                                                                    alpha)
-            batch_loss.backward()
-            cnn_optimizer.step()
-
-            batch_loss_avg += batch_loss.data[0]
-            updates += 1
-
-        progress_bar.set_postfix(
-             magnetloss='%.3f' % (batch_loss_avg / (batch_idx + 1)))
-        batch_builder.update_losses(batch_example_inds,
-                                    batch_example_losses, 'magnet')
-
-        batch_losses.append(batch_loss.data[0])
-
-        # if not i % 100:
-        #     print (i, batch_loss)
-
-        if not i % cluster_refresh_interval:
-            print("Refreshing clusters")
-            if args.dataset == 'svhn':
-                reps = compute_reps(shallow_net, train_dataset, 4680, device)
-            else:
-                reps = compute_reps(shallow_net, train_dataset, 400, device)
-            batch_builder.update_clusters(reps)
+        if args.spladvise:
+            cnn = build_model(args.model, num_classes, channels, size, args)
+            run_student(args, 'spladvise', cnn, train_dataset, train_eval_loader, test_loader,
+                        device, builder=embedding.builder, embedding=embedding)
 
         if args.plot:
-            if not i % 2000:
-                n_plot = 8000
-                #pdb.set_trace()
-                if args.dataset == 'svhn':
-                    plot_embedding(compute_reps(shallow_net, train_dataset, 4680)[:n_plot],
-                                                labels[:n_plot],
-                                                'magnet_results/' + args.folder + '/' + args.dataset + '_magnet_log_' + test_id + '_' + str(i),
-                                                device)
-                else:
-                    plot_embedding(compute_reps(shallow_net, train_dataset, 400)[:n_plot],
-                                                labels[:n_plot],
-                                                'magnet_results/' + args.folder + '/' + args.dataset + '_magnet_log_' + test_id + '_' + str(i),
-                                                device)
+            n_plot = 8000
+            reps = compute_reps(embedding.net, train_eval_loader, device)
+            plot_embedding(reps[:n_plot], labels[:n_plot], '%s_embedding_%d' % (prefix, run_id))
+            plot_smooth(embedding.losses, '%s_batch_losses_%d' % (prefix, run_id))
+        magnet_logger.close()
 
-        batch_example_inds, batch_class_inds = batch_builder.gen_batch()
-        train_loader.sampler.batch_indices = batch_example_inds
 
-        row = {'epoch': str(updates), 'batch_loss': str(batch_loss.data[0])}
-        magnet_logger.writerow(row)
-
-    if args.plot:
-        plot_smooth(batch_losses, "batch-losses")
-
-    magnet_logger.close()
-
-if args.spladvise:
-    shallow_net = torch.nn.DataParallel(shallow_net).to(device)
-    args.batch_size = 64
-    n_train = len(train_dataset)
-
-    train_sampler = SubsetSequentialSampler(range(len(train_dataset)), range(args.batch_size))
-    train_loader = DataLoader(train_dataset,
-                             batch_size=args.batch_size,
-                             shuffle=False,
-                             num_workers=1,
-                             sampler=train_sampler)
-
-    test_loader = DataLoader(test_dataset,
-                            batch_size=args.batch_size,
-                            shuffle=True,
-                            num_workers=1)
-
-    k = 8
-    m = 8
-    d = 8
-    alpha = 1.0
-
-    shallow_optimizer = torch.optim.Adam(shallow_net.parameters(), lr=args.learning_rate2)
-    minibatch_magnet_loss = MagnetLoss(device=device)
-
-    if args.dataset == 'svhn':
-        labels = train_dataset.labels
-    else:
-        labels = getattr(train_dataset, 'train_labels')
-
-    if args.dataset == 'svhn':
-        initial_reps = compute_reps(shallow_net, train_dataset, 4680, device)
-    else:
-        initial_reps = compute_reps(shallow_net, train_dataset, 400, device)
-
-    batch_builder = ClusterBatchBuilder(labels, k, m, d)
-    batch_builder.update_clusters(initial_reps, max_iter=args.max_iter)
-
-    batch_losses = []
-
-    batch_example_inds, batch_class_inds = batch_builder.gen_batch()
-    train_loader.sampler.batch_indices = batch_example_inds
-
-    if args.dataset in ['mnist', 'fashionmnist']:
-        n_epochs = 15
-    elif args.dataset in ['cifar10', 'cifar100', 'svhn']:
-        n_epochs = 30
-    elif args.dataset in ['tinyimagenet']:
-        n_epochs = 50
-
-    epoch_steps = int(ceil(float(len(train_dataset) / args.batch_size)))
-    #epoch_steps = len(train_loader)
-    n_steps = epoch_steps * n_epochs
-    cluster_refresh_interval = epoch_steps
-
-    _ = shallow_net.train()
-    updates = 0
-
-    #if args.dataset in ['cifar10', 'cifar100']:
-    #    n_steps = 200
-
-    if args.dataset in ['svhn']:
-        n_steps = 8000
-
-    progress_bar = tqdm(range(n_steps))
-    for i in progress_bar:
-        batch_loss_avg = 0.
-
-        for batch_idx, (images, targets) in enumerate(train_loader):
-            #progress_bar.set_description('Epoch ' + str(updates))
-            images = Variable(images).to(device)
-            targets = Variable(targets).to(device)
-
-            shallow_net.zero_grad()
-            pred, _ = shallow_net(images)
-
-            batch_loss, batch_example_losses = minibatch_magnet_loss(pred,
-                                                                    batch_class_inds,
-                                                                    m,
-                                                                    d,
-                                                                    alpha)
-            batch_loss.backward()
-            shallow_optimizer.step()
-
-            batch_loss_avg += batch_loss.item()
-            updates += 1
-
-        progress_bar.set_postfix(
-             magnetloss='%.3f' % (batch_loss_avg / (batch_idx + 1)))
-
-        batch_builder.update_losses(batch_example_inds,
-                                    batch_example_losses, 'magnet')
-
-        batch_losses.append(batch_loss.item())
-
-        # if not i % 100:
-        #     print (i, batch_loss)
-
-        if not i % cluster_refresh_interval:
-            print("Refreshing clusters")
-            if args.dataset == 'svhn':
-                reps = compute_reps(shallow_net, train_dataset, 4680, device)
-            else:
-                reps = compute_reps(shallow_net, train_dataset, 400, device)
-            batch_builder.update_clusters(reps)
-
-        if args.plot:
-            if not i % 1000:
-                n_plot = 8000
-                if args.dataset == 'svhn':
-                    plot_embedding(compute_reps(shallow_net, train_dataset, 4680, device)[:n_plot], 
-                                   labels[:n_plot], 
-                                   'spl_advise_results/' + args.folder + '/magnet/' + args.dataset + '_spladvise_magnet_log_' + test_id + '_' + str(i))
-                else:
-                    plot_embedding(compute_reps(shallow_net, train_dataset, 400, device)[:n_plot], 
-                                   labels[:n_plot], 
-                                   'spl_advise_results/' + args.folder + '/magnet/' + args.dataset + '_spladvise_magnet_log_' + test_id + '_' + str(i))
-
-        batch_example_inds, batch_class_inds = batch_builder.gen_batch()
-        train_loader.sampler.batch_indices = batch_example_inds
-
-        row = {'epoch': str(updates), 'batch_loss': str(batch_loss.data[0])}
-        spladvise_magnet_logger.writerow(row)
-
-    if args.plot:
-        plot_smooth(batch_losses, args.dataset + '_' + test_id + '_batch-losses')
-
-    spladvise_magnet_logger.close()
-
-    cnn = torch.nn.DataParallel(cnn).cuda()
-
-    if args.dataset in ['cifar10', 'cifar100', 'svhn']:
-        args.batch_size = 128
-    else:
-        args.batch_size = 64
-
-    train_sampler = SubsetSequentialSampler(range(len(train_dataset)), range(len(train_dataset)))
-    train_loader = DataLoader(train_dataset,
-                             batch_size=args.batch_size,
-                             shuffle=False,
-                             num_workers=4,
-                             pin_memory=True,
-                             sampler=train_sampler)
-
-    test_loader = DataLoader(test_dataset,
-                            batch_size=args.batch_size,
-                            shuffle=False,
-                            pin_memory=True,
-                            num_workers=4)
-
-    batch_train_inds = np.random.choice(range(len(train_dataset)), len(train_dataset), replace=False)
-    train_loader.sampler.batch_indices = batch_train_inds
-    #pdb.set_trace()
-
-    updates = 0
-    num_samples = 0
-
-    epoch_steps = int(ceil(len(train_dataset)) / args.batch_size)
-    n_steps = epoch_steps * 15
-
-    if args.dataset in ['cifar10', 'svhn']:
-        spld_params = [500, 5e-1, 1e-1, 1e-1]
-    elif args.dataset in ['mnist', 'fashionmnist']:
-        spld_params = [500, 5e-1, 1e-1, 1e-1]
-    elif args.dataset in ['cifar100']:
-        spld_params = [10, 5e-1, 1e-1, 1e-1]
-        #spld_params = [500, 1e-3, 5e-2, 1e-1]
-        #spld_params = [100, 1e-3, 5e-2, 1e-1]
-
-    if args.dataset == 'svhn':
-        labels = train_dataset.labels
-    else:
-        labels = getattr(train_dataset, 'train_labels')
-
-    for i in range(n_steps):
-        loss_vec = np.array([])
-        xentropy_loss_avg = 0.
-        xentropy_loss_extrap_avg = 0.
-        correct = 0.
-        total = 0.
-
-        progress_bar = tqdm(train_loader)
-        for batch_idx, (images, labels) in enumerate(progress_bar):
-            progress_bar.set_description('Epoch ' + str(updates))
-
-            # if args.dataset == 'svhn':
-            #     labels = labels.type_as(torch.LongTensor()).view(-1) - 1
-
-            images = Variable(images).to(device)
-            labels = Variable(labels).to(device)
-
-            cnn.zero_grad()
-            pred, features = cnn(images)
-
-            # Compute the loss for each sample in the minibatch
-            onehot_target = Variable(encode_onehot(labels, args.num_classes))
-            xentropy_loss_vector = -1 * torch.sum(torch.log(F.softmax(pred))
-                                                                * onehot_target,
-                                                            dim=1,
-                                                            keepdim=True)
-
-            # Sum minibatch loss vector
-            loss_vec = np.append(loss_vec,
-                                    xentropy_loss_vector.data.cpu().numpy())
-            xentropy_loss_vector_sum = xentropy_loss_vector.sum()
-
-            # Average minibatch loss vector
-            xentropy_loss_vector_mean = xentropy_loss_vector.mean()
-            xentropy_loss_avg += xentropy_loss_vector_mean.data[0]
-            #pdb.set_trace()
-
-            # Backward
-            xentropy_loss_vector_mean.backward()
-            cnn_optimizer.step()
-
-            # Calculate running average of accuracy
-            _, pred = torch.max(pred.data, 1)
-            total += labels.size(0)
-            correct += (pred == labels.data).sum()
-            accuracy = correct / total
-
-            start = batch_idx * images.size(0)
-            stop = start + images.size(0)
-            #pdb.set_trace()
-            progress_bar.set_postfix(
-                xentropy='%.3f' % (xentropy_loss_avg / (batch_idx + 1)),
-                acc='%.3f' % accuracy)
-
-            updates += 1
-
-            batch_builder.update_losses(batch_train_inds[start:stop],
-                                    xentropy_loss_vector.squeeze(), 'spl')
-
-        torchvision.utils.save_image(images.data, 'spl_advise_results/' + args.folder + '/' + args.dataset + '_spladvise_magnet_log_' + test_id + '.jpg', normalize=True)
-
-        test_acc, test_loss = test(cnn, test_loader)
-        tqdm.write('test_acc: %.3f' % (test_acc))
-
-        row = {'epoch': str(updates), 'train_acc': str(accuracy), 'train_loss': str(xentropy_loss_avg / (updates)), 'test_acc': str(test_acc), 'test_loss': str(test_loss)}
-        spladvise_logger.writerow(row)
-
-        if args.en_scheduler:
-            scheduler.step(updates)
-
-        batch_train_inds = batch_builder.gen_batch_spl(spld_params[0], spld_params[1], args.batch_size)
-        #np.random.shuffle(batch_train_inds)
-        train_loader.sampler.batch_indices = batch_train_inds
-
-        # Increase the learning pace
-        spld_params[0] *= (1+spld_params[2])
-        spld_params[0] = int(round(spld_params[0]))
-        spld_params[1] *= (1+spld_params[3])
-
-        if args.dataset in ['cifar10', 'cifar100']:
-            if updates >= 200*390:
-                break
-        elif args.dataset in ['mnist','fashionmnist']:
-            if updates >= 60*390:
-                break
-    spladvise_logger.close()
+if __name__ == '__main__':
+    main()
