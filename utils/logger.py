@@ -1,20 +1,19 @@
 import csv
-from utils.train_settings import parse_settings
 
-args = parse_settings()
 
 class CSVLogger():
+    """CSV log whose header lists the run configuration."""
 
-    def __init__(self, filename='log.csv', fieldnames=['epoch']):
+    def __init__(self, filename, fieldnames, args=None):
         self.filename = filename
-        self.csv_file = open(filename, 'w')
+        self.csv_file = open(filename, 'w', newline='')
 
         # Write model configuration at top of csv
         writer = csv.writer(self.csv_file)
-
-        for arg in vars(args):
-            writer.writerow([arg, getattr(args, arg)])
-        writer.writerow([''])
+        if args is not None:
+            for arg in vars(args):
+                writer.writerow([arg, getattr(args, arg)])
+            writer.writerow([''])
 
         self.writer = csv.DictWriter(self.csv_file, fieldnames=fieldnames)
         self.writer.writeheader()

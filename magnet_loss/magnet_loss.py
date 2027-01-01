@@ -15,137 +15,59 @@
 # You should have received a copy of the GNU General Public License along with
 # SPL-ADVisE. If not, see <http://www.gnu.org/licenses/>.
 
+import numpy as np
 import torch
 import torch.nn as nn
-from torch.autograd import Variable
 import torch.nn.functional as F
 
-import numpy as np
-import pdb
-
-GPU_INT_DTYPE = torch.cuda.IntTensor
-GPU_LONG_DTYPE = torch.cuda.LongTensor
-GPU_FLOAT_DTYPE = torch.cuda.FloatTensor
-
-INT_DTYPE = torch.IntTensor
-LONG_DTYPE = torch.LongTensor
-FLOAT_DTYPE = torch.FloatTensor
 
 class MagnetLoss(nn.Module):
-	def __init__(self, alpha=1.0, device='cpu'):
-		super(MagnetLoss, self).__init__()
-		self.r = None
-		self.classes = None
-		self.clusters = None
-		self.cluster_classes = None
-		self.n_clusters = None
-		self.alpha = alpha
-		self.device = device
+    """Magnet loss (Rippel et al., 2016), Eq. 1 of the SPL-ADVisE paper.
 
-	def forward(self, r, classes, m, d, alpha=1.0):
+    The mini-batch holds ``m`` clusters of ``d`` consecutive examples each, as
+    produced by ``ClusterBatchBuilder.gen_batch``. For an example r in cluster
+    m with batch mean mu_m, the loss is
 
-		self.r = r
+        { -log( exp(-|r - mu_m|^2 / (2 sigma^2) - alpha)
+                / sum_{mu : C(mu) != C(r)} exp(-|r - mu|^2 / (2 sigma^2)) ) }_+
 
-		if self.device == 'cuda':
-			self.classes = torch.from_numpy(classes).type(GPU_LONG_DTYPE)
-			self.clusters, _ = torch.sort(torch.arange(0, float(m)).repeat(d))
-			self.clusters = self.clusters.type(GPU_INT_DTYPE)
-		else:
-			self.classes = torch.from_numpy(classes).type(LONG_DTYPE)
-			self.clusters, _ = torch.sort(torch.arange(0, float(m)).repeat(d))
-			self.clusters = self.clusters.type(INT_DTYPE)
+    where sigma^2 = 1 / (N - 1) * sum_n |r_n - mu(r_n)|^2 over the N = m * d
+    examples of the batch and {.}_+ is the hinge at zero.
+    """
 
-		self.cluster_classes = self.classes[0:m*d:d]
-		self.n_clusters = m
-		self.alpha = alpha
-		#pdb.set_trace()
+    def __init__(self, alpha=1.0):
+        super().__init__()
+        self.alpha = alpha
 
-		# Take cluster means within the batch
-		cluster_examples = dynamic_partition(self.r, self.clusters, self.n_clusters)
-		#pdb.set_trace()
+    def forward(self, r, classes, m, d, alpha=None):
+        alpha = self.alpha if alpha is None else alpha
+        device = r.device
+        n = r.size(0)
+        if n != m * d:
+            raise ValueError('Expected %d = m * d examples, got %d' % (m * d, n))
 
-		cluster_means = torch.stack([torch.mean(x, dim=0) for x in cluster_examples])
-		#pdb.set_trace()
+        classes = torch.as_tensor(np.asarray(classes), dtype=torch.long, device=device)
+        clusters = torch.arange(m, device=device).repeat_interleave(d)
+        cluster_classes = classes[0:m * d:d]
 
-		sample_costs = compute_euclidean_distance(cluster_means, expand_dims(r, 1))
-		#pdb.set_trace()
+        # Cluster means within the batch (clusters are d consecutive rows).
+        cluster_means = r.view(m, d, -1).mean(dim=1)
 
-		if self.device == 'cuda':
-			clusters_tensor = self.clusters.type(GPU_FLOAT_DTYPE)
-			n_clusters_tensor = torch.arange(0, self.n_clusters).type(GPU_FLOAT_DTYPE)
-			intra_cluster_mask = Variable(comparison_mask(clusters_tensor, n_clusters_tensor).type(GPU_FLOAT_DTYPE))
-		else:
-			clusters_tensor = self.clusters.type(FLOAT_DTYPE)
-			n_clusters_tensor = torch.arange(0, self.n_clusters).type(FLOAT_DTYPE)
-			intra_cluster_mask = Variable(comparison_mask(clusters_tensor, n_clusters_tensor).type(FLOAT_DTYPE))
-		#pdb.set_trace()
+        # Squared distance of every example to every cluster mean, (N, m).
+        sample_costs = ((r.unsqueeze(1) - cluster_means.unsqueeze(0)) ** 2).sum(dim=2)
 
-		#pdb.set_trace()
+        intra_cluster_mask = clusters.unsqueeze(1) == torch.arange(m, device=device).unsqueeze(0)
+        intra_cluster_costs = (sample_costs * intra_cluster_mask).sum(dim=1)
 
-		intra_cluster_costs = torch.sum(intra_cluster_mask * sample_costs, dim=1)
-		#pdb.set_trace()
+        variance = intra_cluster_costs.sum() / float(n - 1)
+        var_normalizer = -1.0 / (2.0 * variance)
 
-		N = r.size()[0]
-		#pdb.set_trace()
+        numerator_logit = var_normalizer * intra_cluster_costs - alpha
 
-		variance = torch.sum(intra_cluster_costs) / float(N - 1)
-		#pdb.set_trace()
+        # Only clusters of a different class enter the denominator.
+        diff_class_mask = classes.unsqueeze(1) != cluster_classes.unsqueeze(0)
+        denom_logits = (var_normalizer * sample_costs).masked_fill(~diff_class_mask, float('-inf'))
+        log_denominator = torch.logsumexp(denom_logits, dim=1)
 
-		var_normalizer = -1 / (2 * variance**2)
-		#pdb.set_trace()
-
-		# Compute numerator
-		numerator = torch.exp(var_normalizer * intra_cluster_costs - self.alpha)
-		#pdb.set_trace()
-
-		if self.device == 'cuda':
-			classes_tensor = self.classes.type(GPU_FLOAT_DTYPE)
-			cluster_classes_tensor = self.cluster_classes.type(GPU_FLOAT_DTYPE)
-			# Compute denominator
-			diff_class_mask = Variable(comparison_mask(classes_tensor, cluster_classes_tensor).type(GPU_FLOAT_DTYPE))
-		else:
-			classes_tensor = self.classes.type(FLOAT_DTYPE)
-			cluster_classes_tensor = self.cluster_classes.type(FLOAT_DTYPE)
-			# Compute denominator
-			diff_class_mask = Variable(comparison_mask(classes_tensor, cluster_classes_tensor).type(FLOAT_DTYPE))
-
-		diff_class_mask = 1 - diff_class_mask # Logical not on ByteTensor
-		#pdb.set_trace()
-
-		denom_sample_costs = torch.exp(var_normalizer * sample_costs)
-		#pdb.set_trace()
-
-		denominator = torch.sum(diff_class_mask * denom_sample_costs, dim=1)
-		#pdb.set_trace()
-
-		epsilon = 1e-8
-		#pdb.set_trace()
-
-		losses = F.relu(-torch.log(numerator / (denominator + epsilon) + epsilon))
-		#pdb.set_trace()
-
-		total_loss = torch.mean(losses)
-		#pdb.set_trace()
-
-		return total_loss, losses		
-
-def expand_dims(var, dim=0):
-	""" Is similar to [numpy.expand_dims](https://docs.scipy.org/doc/numpy/reference/generated/numpy.expand_dims.html).
-		var = torch.range(0, 9).view(-1, 2)
-		torch.expand_dims(var, 0).size()
-		# (1, 5, 2)
-	"""
-	sizes = list(var.size())
-	sizes.insert(dim, 1)
-	return var.view(*sizes)
-
-def comparison_mask(a_labels, b_labels):
-	return torch.eq(expand_dims(a_labels, 1), 
-					expand_dims(b_labels, 0))
-
-def dynamic_partition(X, partitions, n_clusters):
-	cluster_bin = torch.chunk(X, n_clusters)
-	return cluster_bin
-
-def compute_euclidean_distance(x, y):
-	return torch.sum((x - y)**2, dim=2)
+        losses = F.relu(log_denominator - numerator_logit)
+        return losses.mean(), losses

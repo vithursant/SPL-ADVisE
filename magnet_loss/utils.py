@@ -1,25 +1,32 @@
-#import tensorflow as tf
-import numpy as np
+from itertools import chain
+
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib import offsetbox
 from mpl_toolkits.axes_grid1 import ImageGrid
-from sklearn.utils import linear_assignment_
-from scipy.stats import itemfreq
+from scipy.optimize import linear_sum_assignment
 from sklearn.cluster import KMeans
-from itertools import chain
-import pdb
+
 
 # Visualization
-def moving_average(a, n=3) :
+def moving_average(a, n=3):
     # Adapted from http://stackoverflow.com/questions/14313510/does-numpy-have-a-function-for-calculating-moving-average
     ret = np.cumsum(a, dtype=float)
     ret[n:] = ret[n:] - ret[:-n]
     return ret[n - 1:] / n
 
-def plot_smooth(history, name):
-    #pdb.set_trace()
-    plt.plot(history, 'c', moving_average(history, 20), 'b')
-    plt.savefig(str(name) + '.eps')
+
+def plot_smooth(history, name, n=20):
+    plt.figure()
+    if len(history) >= n:
+        plt.plot(history, 'c', moving_average(history, n), 'b')
+    else:
+        plt.plot(history, 'c')
+    plt.savefig(str(name) + '.pdf')
+    plt.close()
+
 
 def show_images(H):
     # make a square grid
@@ -32,30 +39,28 @@ def show_images(H):
     for i in range(num):
         grid[i].axis('off')
         grid[i].imshow(H[i], cmap='Greys')
-        
+
     # Turn any unused axes off
     for j in range(i, len(grid)):
         grid[j].axis('off')
 
 
-def plot_embedding(X, y, imgs=None, title=None, name=None):
-    #pdb.set_trace()
+def plot_embedding(X, y, name, imgs=None, title=None):
+    """Scatter the first two embedding dimensions, labeled by class."""
     # Adapted from http://scikit-learn.org/stable/auto_examples/manifold/plot_lle_digits.html
+    X = np.asarray(X)[:, :2]
+    y = np.asarray(y)
     x_min, x_max = np.min(X, 0), np.max(X, 0)
-    X = (X - x_min) / (x_max - x_min)
+    X = (X - x_min) / np.maximum(x_max - x_min, 1e-12)
 
-    # Plot colors numbers
-    plt.figure(figsize=(10,10))
+    plt.figure(figsize=(10, 10))
     ax = plt.subplot(111)
     for i in range(X.shape[0]):
-        # plot colored number
         plt.text(X[i, 0], X[i, 1], str(y[i]),
                  color=plt.cm.Set1(y[i] / 10.),
                  fontdict={'weight': 'bold', 'size': 9})
 
-    # Add image overlays
     if imgs is not None and hasattr(offsetbox, 'AnnotationBbox'):
-        # only print thumbnails with matplotlib > 1.0
         shown_images = np.array([[1., 1.]])  # just something big
         for i in range(X.shape[0]):
             dist = np.sum((X[i] - shown_images) ** 2, 1)
@@ -72,64 +77,40 @@ def plot_embedding(X, y, imgs=None, title=None, name=None):
         plt.title(title)
 
     plt.savefig(str(name) + '.pdf')
+    plt.close()
+
 
 def zip_chain(a, b):
     return list(chain(*zip(a, b)))
 
 
-def plot_metric(*args, **kwargs):
-
-    name = args[0]
-    plot_data = []
-    for i in range(1, len(args), 2):
-        metrics = args[i]
-        d = [m[name] for m in metrics]
-        color = args[i + 1]
-        plot_data.extend(zip_chain(d, color * len(d)))
-
-    plt.plot(*plot_data)
-    if kwargs['title']:
-        plt.title(kwargs['title'])
-    plt.show()
-
-
-
 # Evaluation
-
 def compute_rand_index(emb, labels):
     """
     https://en.wikipedia.org/wiki/Rand_index
     """
+    labels = np.asarray(labels)
     n = len(emb)
     k = np.unique(labels).size
 
-    m = KMeans(k)
-    m.fit(emb)
-    emb_labels = m.predict(emb)
+    emb_labels = KMeans(n_clusters=k, n_init=10).fit_predict(emb)
 
-    agreements = 0
-    for i, j in zip(*np.triu_indices(n, 1)):
-        emb_same = emb_labels[i] == emb_labels[j]
-        gt_same = labels[i] == labels[j]
-
-        if emb_same == gt_same:
-            agreements += 1
-
-    return float(agreements) / (n * (n-1) / 2)
+    same_emb = emb_labels[:, None] == emb_labels[None, :]
+    same_gt = labels[:, None] == labels[None, :]
+    iu = np.triu_indices(n, 1)
+    agreements = np.sum(same_emb[iu] == same_gt[iu])
+    return float(agreements) / (n * (n - 1) / 2)
 
 
 def unsupervised_clustering_accuracy(emb, labels):
+    """Accuracy of k-means on the embedding under the best cluster-to-class
+    assignment (Hungarian matching)."""
+    labels = np.asarray(labels)
     k = np.unique(labels).size
-    kmeans = KMeans(n_clusters=k, max_iter=35, n_init=15, n_jobs=-1).fit(emb)
-    emb_labels = kmeans.labels_
-    G = np.zeros((k,k))
+    emb_labels = KMeans(n_clusters=k, max_iter=35, n_init=15).fit_predict(emb)
+    G = np.zeros((k, k))
     for i in range(k):
-        lbl = labels[emb_labels == i]
-        uc = itemfreq(lbl)
-        for uu, cc in uc:
-            G[i,uu] = -cc
-    A = linear_assignment_.linear_assignment(G)
-    acc = 0.0
-    for (cluster, best) in A:
-        acc -= G[cluster,best]
-    return acc / float(len(labels))
+        lbl, counts = np.unique(labels[emb_labels == i], return_counts=True)
+        G[i, lbl] = -counts
+    rows, cols = linear_sum_assignment(G)
+    return -G[rows, cols].sum() / float(len(labels))
