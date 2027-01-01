@@ -8,7 +8,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torch.autograd import Variable
 
 
 class PreActBlock(nn.Module):
@@ -74,6 +73,9 @@ class PreActResNet(nn.Module):
         self.layer2 = self._make_layer(block, 128, num_blocks[1], stride=2)
         self.layer3 = self._make_layer(block, 256, num_blocks[2], stride=2)
         self.layer4 = self._make_layer(block, 512, num_blocks[3], stride=2)
+        # Pre-activation blocks leave the last output un-normalized, so the
+        # network ends with BN-ReLU before pooling (He et al., 2016).
+        self.bn = nn.BatchNorm2d(512*block.expansion)
         self.linear = nn.Linear(512*block.expansion, num_classes)
 
     def _make_layer(self, block, planes, num_blocks, stride):
@@ -90,7 +92,8 @@ class PreActResNet(nn.Module):
         out = self.layer2(out)
         out = self.layer3(out)
         out = self.layer4(out)
-        out = F.avg_pool2d(out, 4)
+        out = F.relu(self.bn(out))
+        out = F.adaptive_avg_pool2d(out, 1)
         out = out.view(out.size(0), -1)
         features = out
         out = self.linear(out)
@@ -119,7 +122,7 @@ def PreActResNet152(**kwargs):
 
 def test():
     net = PreActResNet18()
-    y = net(Variable(torch.randn(1,3,32,32)))
-    print(y.size())
+    y = net(torch.randn(1,3,32,32))
+    print(y[0].size())
 
 # test()

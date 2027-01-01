@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torch.autograd import Variable
 from collections import OrderedDict
 import math
 
@@ -76,4 +75,4 @@ class ResNetCifar10(nn.Module):
         features = x
         x = self.fc(x)
         
-        return F.log_softmax(x), features
+        return F.log_softmax(x, dim=1), features

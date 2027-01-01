@@ -3,7 +3,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from torch.autograd import Variable
 
 
 class Inception(nn.Module):
@@ -102,5 +101,5 @@ class GoogLeNet(nn.Module):
 
 # net = GoogLeNet()
 # x = torch.randn(1,3,32,32)
-# y = net(Variable(x))
+# y = net(x)
 # print(y.size())

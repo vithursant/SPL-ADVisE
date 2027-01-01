@@ -2,18 +2,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models
-import utils
+import torch.utils.model_zoo as model_zoo
 import math
-from torch.autograd import Variable
 
 class FashionSimpleNet(nn.Module):
 
     """ Simple network"""
 
-    def __init__(self, emb_dim):
+    def __init__(self, emb_dim, channels=1, image_size=28):
         super(FashionSimpleNet, self).__init__()
         self.features = nn.Sequential(
-            nn.Conv2d(1,32, kernel_size=3, padding=1), # 28
+            nn.Conv2d(channels, 32, kernel_size=3, padding=1), # 28
             nn.ReLU(inplace=True),
             nn.MaxPool2d(kernel_size=2, stride=2), # 14
 
@@ -21,24 +20,20 @@ class FashionSimpleNet(nn.Module):
             nn.ReLU(inplace=True),
             nn.MaxPool2d(kernel_size=2, stride=2) # 7
         )
+        self.flat_dim = 64 * (image_size // 4) ** 2
         self.classifier = nn.Sequential(
             nn.Dropout(),
-            nn.Linear(64 * 7 * 7, 128),
+            nn.Linear(self.flat_dim, 128),
             nn.ReLU(inplace=True),
-            # nn.Linear(128, 10)
             nn.Linear(128, emb_dim)
         )
 
     def forward(self, x):
         x = self.features(x)
-        x = x.view(x.size(0), 64 * 7 * 7)
+        x = x.view(x.size(0), -1)
         features = x
         x = self.classifier(x)
         return x, features
-
-
-
-
 
 
 ###############################################################################
@@ -248,6 +243,6 @@ def resnet152(pretrained=False, **kwargs):
 if __name__ == '__main__':
     net = resnet18()
     print(net)
-    y = net(Variable(torch.randn(1,1,28,28)))
+    y = net(torch.randn(1,1,28,28))
     # size = utils.calculate_feature_size(net.features,(28,28))
     print(y)
